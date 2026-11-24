@@ -236,9 +236,12 @@ inline OmniSubOpCombine FillSerKeyColumns(
             refs.resize(numRows);
             auto* base = d.Base();
             if (layout == DVecLayout::Constant) {
-                auto sv = static_cast<omniruntime::vec::ConstVector<std::string_view>*>(
-                              base)->GetConstValue();
+                /* Constant layout: route through DecodedVector::GetValue —
+                 * the engine's own typed accessor for the layout — instead
+                 * of raw-casting d.Base() (the underlying vector type is
+                 * not guaranteed to be ConstVector<string_view>). */
                 for (int32_t r = 0; r < numRows; ++r) {
+                    auto sv = d.GetValue<std::string_view>(rowBegin + r);
                     refs[r].data = reinterpret_cast<const char*>(sv.data());
                     refs[r].size = static_cast<uint32_t>(sv.size());
                 }
