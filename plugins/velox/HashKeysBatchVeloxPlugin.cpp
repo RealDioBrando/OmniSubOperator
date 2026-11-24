@@ -13,6 +13,7 @@
  */
 #include <atomic>
 #include <cstdio>
+#include <dlfcn.h>
 #include <vector>
 
 /* OmniSubOperator kernel + velox adapter */
@@ -37,7 +38,8 @@ using HashKeysHook = bool (*)(
     uint64_t* hashes);
 
 using RowKeysHook = bool (*)(
-    folly::Range<char**> rows,
+    char* const* rows,
+    int64_t numRows,
     const RowContainer* container,
     int32_t numKeys,
     uint64_t algo_tag,
@@ -114,7 +116,8 @@ static bool HashKeysHookImpl(
  * Returns true = hashes computed (XXHash), false = not covered (native).
  * --------------------------------------------------------------------------- */
 static bool RowKeysHookImpl(
-        folly::Range<char**> rows,
+        char* const* rows,
+        int64_t numRows,
         const facebook::velox::exec::RowContainer* container,
         int32_t numKeys,
         uint64_t algo_tag,
@@ -139,10 +142,13 @@ static bool RowKeysHookImpl(
         return false;
     }
 
-    /* Assemble args and call kernel */
+    /* Assemble args and call kernel. Raw pointer + count across the seam
+     * boundary (opDev-style, cf. xxhashRowKeysBatch): keeps folly::Range
+     * out of the hook type — GCC12 + system folly hard-errors when the
+     * Range<char**> conversion-operator set gets instantiated. */
     OmniSubOpHashRowsArgs args = {};
-    args.rows = const_cast<const char**>(rows.data());
-    args.num_rows = (int32_t)rows.size();
+    args.rows = const_cast<const char**>(rows);
+    args.num_rows = (int32_t)numRows;
     args.num_keys = numKeys;
     args.cols = scratch.columns.data();
     args.algo = OMNI_SUBOP_HASH_XXH3;
@@ -169,29 +175,30 @@ extern "C" {
 
 /* Required by Gluten UdfLoader — called after dlopen */
 void registerUdf() {
-    /* Install both hooks into HashTable's seam.
-     * The setHashKeysHook/setRowKeysHook functions are defined in
-     * HashTable.cpp (added by the velox seam patch, Block 2).
-     * They are resolved from the host process at runtime. */
+    /* Install both hooks into HashTable's seam. The seam (Block 2, velox
+     * subop_2026_1230_dev) exposes extern "C" setters with stable names:
+     *   omniSubOpSetHashKeysHook / omniSubOpSetRowKeysHook
+     * Resolved from the host process (velox library already loaded). */
+    using facebook::velox::exec::HashKeysHook;
+    using facebook::velox::exec::RowKeysHook;
 
-    /* TODO: After Block 2 seam is in place, call:
-     *   facebook::velox::exec::setHashKeysHook(
-     *       &omni_subop::velox_plugin::HashKeysHookImpl);
-     *   facebook::velox::exec::setRowKeysHook(
-     *       &omni_subop::velox_plugin::RowKeysHookImpl);
-     *
-     * For now, we store the function pointers so the seam can
-     * retrieve them when it's integrated.
-     */
+    auto setColumnHook = reinterpret_cast<void (*)(HashKeysHook)>(
+        dlsym(RTLD_DEFAULT, "omniSubOpSetHashKeysHook"));
+    auto setRowHook = reinterpret_cast<void (*)(RowKeysHook)>(
+        dlsym(RTLD_DEFAULT, "omniSubOpSetRowKeysHook"));
 
-    /* NOTE: The actual hook installation requires the seam to be
-     * present in the velox subop_2026_1230_dev branch. The seam
-     * (Block 2) adds setHashKeysHook/setRowKeysHook to HashTable.cpp.
-     * This plugin will be functional after Block 2 is applied. */
+    if (setColumnHook == nullptr || setRowHook == nullptr) {
+        fprintf(stderr,
+                "[OmniSubOperator] keyHasher plugin: seam setters not found "
+                "(velox without keyHasher seam?) — plugin inactive\n");
+        return;
+    }
 
+    setColumnHook(&omni_subop::velox_plugin::HashKeysHookImpl);
+    setRowHook(&omni_subop::velox_plugin::RowKeysHookImpl);
     fprintf(stdout,
-            "[OmniSubOperator] keyHasher plugin loaded "
-            "(hooks will be installed after velox seam integration)\n");
+            "[OmniSubOperator] keyHasher plugin loaded: column/row hooks "
+            "installed\n");
 }
 
 /* Optional: explicit register/unregister for direct dlopen hosts */
