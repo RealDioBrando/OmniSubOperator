@@ -1,0 +1,35 @@
+/*
+ * OmniSubOperator - Micro-operator library for OmniRuntime and Velox
+ * keyHasher micro-operator: row-form dynamic library export.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include "hash_keys_rows_batch.h"
+#include "hash_keys_core.h"
+
+int32_t omni_subop_hash_keys_rows_batch(
+    const OmniSubOpHashRowsArgs* args,
+    OmniSubOpHashKeysResult* result) {
+
+    /* Validate args */
+    if (!args || !result) return OMNI_SUBOP_ERR_INVALID_ARG;
+    if (args->num_rows < 0 || args->num_keys < 1 || !args->rows ||
+        !args->cols || !args->hashes) {
+        return OMNI_SUBOP_ERR_INVALID_ARG;
+    }
+    if (args->num_rows == 0) return OMNI_SUBOP_OK;
+
+    /* Validate algo (only XXH3 this version) */
+    if (args->algo != OMNI_SUBOP_HASH_XXH3) {
+        return OMNI_SUBOP_ERR_UNSUPPORTED;
+    }
+
+    /* Initialize result */
+    result->abi_version = OMNI_SUBOP_ABI_VERSION;
+    result->packed_rows = 0;
+    result->scalar_rows = 0;
+    result->constant_hits = 0;
+    result->dictionary_hits = 0;
+
+    return omni_subop_hash_rows_core(args, result);
+}

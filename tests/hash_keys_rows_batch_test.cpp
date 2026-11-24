@@ -1,0 +1,307 @@
+/*
+ * OmniSubOperator keyHasher micro-operator: row-form unit tests.
+ *
+ * Covers: row-form PACK_FIXED + PER_COLUMN, null via nullByte/nullMask,
+ * column-vs-row consistency (same values must produce same hashes),
+ * boundary cases.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "hash_keys_rows_batch.h"
+#include "hash_keys_batch.h"  /* For column-form comparison */
+
+static int tests_run = 0;
+static int tests_pass = 0;
+static int tests_fail = 0;
+
+#define TEST(name) \
+    do { tests_run++; \
+         if (name()) { tests_pass++; printf("  PASS %s\n", #name); } \
+         else { tests_fail++; printf("  FAIL %s\n", #name); } } while(0)
+
+/* Helper: build a mock row with int64 key at a given offset */
+static void build_mock_row(char* row, size_t row_size, int64_t value,
+                            int32_t offset, int32_t null_byte,
+                            uint8_t null_mask, int is_null) {
+    memset(row, 0, row_size);
+    if (is_null) {
+        row[null_byte] |= null_mask;
+    } else {
+        memcpy(row + offset, &value, sizeof(int64_t));
+    }
+}
+
+/* ---- Test: single int64 key, row-form, no nulls ---- */
+static int test_row_single_i64() {
+    /* Row layout: 16 bytes total, key at offset 0, null flag at byte 8 */
+    const int32_t NUM_ROWS = 4;
+    char rows_data[NUM_ROWS][16];
+    const char* rows[NUM_ROWS];
+    uint64_t hashes[NUM_ROWS];
+    int64_t values[NUM_ROWS] = {100, 200, 300, 400};
+
+    OmniSubOpRowColInfo cols[1] = {
+        {
+            .col_type = OMNI_SUBOP_COL_FIXED,
+            .element_size = 8,
+            .offset = 0,
+            .null_byte = 8,
+            .null_mask = 1,
+        },
+    };
+
+    for (int i = 0; i < NUM_ROWS; i++) {
+        build_mock_row(rows_data[i], 16, values[i], 0, 8, 1, 0);
+        rows[i] = rows_data[i];
+    }
+
+    OmniSubOpHashRowsArgs args = {
+        .rows = rows,
+        .num_rows = NUM_ROWS,
+        .num_keys = 1,
+        .cols = cols,
+        .algo = OMNI_SUBOP_HASH_XXH3,
+        .hashes = hashes,
+    };
+    OmniSubOpHashKeysResult result = {0};
+    int32_t ret = omni_subop_hash_keys_rows_batch(&args, &result);
+    if (ret != OMNI_SUBOP_OK) return 0;
+    if (result.packed_rows != NUM_ROWS) return 0;
+
+    /* Different values -> different hashes */
+    for (int i = 0; i < NUM_ROWS - 1; i++) {
+        if (hashes[i] == hashes[i + 1]) return 0;
+    }
+    return 1;
+}
+
+/* ---- Test: row-form with nulls ---- */
+static int test_row_nulls() {
+    const int32_t NUM_ROWS = 4;
+    char rows_data[NUM_ROWS][16];
+    const char* rows[NUM_ROWS];
+    uint64_t hashes[NUM_ROWS];
+    int64_t values[NUM_ROWS] = {10, 20, 30, 40};
+    int is_null[NUM_ROWS] = {0, 1, 0, 1};
+
+    OmniSubOpRowColInfo cols[1] = {
+        {
+            .col_type = OMNI_SUBOP_COL_FIXED,
+            .element_size = 8,
+            .offset = 0,
+            .null_byte = 8,
+            .null_mask = 1,
+        },
+    };
+
+    for (int i = 0; i < NUM_ROWS; i++) {
+        build_mock_row(rows_data[i], 16, values[i], 0, 8, 1, is_null[i]);
+        rows[i] = rows_data[i];
+    }
+
+    OmniSubOpHashRowsArgs args = {
+        .rows = rows,
+        .num_rows = NUM_ROWS,
+        .num_keys = 1,
+        .cols = cols,
+        .algo = OMNI_SUBOP_HASH_XXH3,
+        .hashes = hashes,
+    };
+    OmniSubOpHashKeysResult result = {0};
+    int32_t ret = omni_subop_hash_keys_rows_batch(&args, &result);
+    if (ret != OMNI_SUBOP_OK) return 0;
+
+    /* Null rows (1, 3) should have same hash */
+    if (hashes[1] != hashes[3]) return 0;
+    /* Non-null rows should differ from null */
+    if (hashes[0] == hashes[1]) return 0;
+    return 1;
+}
+
+/* ---- Test: column-vs-row consistency (golden baseline) ---- */
+static int test_col_vs_row_consistency() {
+    /* Same key values: compute via column-form and row-form, compare */
+    const int32_t NUM_ROWS = 5;
+    int64_t values[NUM_ROWS] = {1, 2, 3, 4, 5};
+    uint64_t col_hashes[NUM_ROWS];
+    uint64_t row_hashes[NUM_ROWS];
+
+    /* Column form */
+    OmniSubOpKeyColumn col = {
+        .col_type = OMNI_SUBOP_COL_FIXED,
+        .element_size = 8,
+        .layout = OMNI_SUBOP_KEY_FLAT,
+        .values = values,
+        .indices = NULL, .dict_size = 0, .nulls = NULL, .has_nulls = 0,
+    };
+    OmniSubOpHashKeysArgs col_args = {
+        .num_rows = NUM_ROWS,
+        .active_rows = NULL,
+        .keys = &col,
+        .num_keys = 1,
+        .algo = OMNI_SUBOP_HASH_XXH3,
+        .combine = OMNI_SUBOP_COMBINE_PACK_FIXED,
+        .hashes = col_hashes,
+    };
+    OmniSubOpHashKeysResult col_result = {0};
+    if (omni_subop_hash_keys_batch(&col_args, &col_result) != OMNI_SUBOP_OK)
+        return 0;
+
+    /* Row form: build mock rows with same values */
+    char rows_data[NUM_ROWS][16];
+    const char* rows[NUM_ROWS];
+    OmniSubOpRowColInfo row_cols[1] = {
+        {
+            .col_type = OMNI_SUBOP_COL_FIXED,
+            .element_size = 8,
+            .offset = 0,
+            .null_byte = 8,
+            .null_mask = 1,
+        },
+    };
+    for (int i = 0; i < NUM_ROWS; i++) {
+        build_mock_row(rows_data[i], 16, values[i], 0, 8, 1, 0);
+        rows[i] = rows_data[i];
+    }
+    OmniSubOpHashRowsArgs row_args = {
+        .rows = rows,
+        .num_rows = NUM_ROWS,
+        .num_keys = 1,
+        .cols = row_cols,
+        .algo = OMNI_SUBOP_HASH_XXH3,
+        .hashes = row_hashes,
+    };
+    OmniSubOpHashKeysResult row_result = {0};
+    if (omni_subop_hash_keys_rows_batch(&row_args, &row_result) != OMNI_SUBOP_OK)
+        return 0;
+
+    /* Compare: every row must have identical hash */
+    for (int i = 0; i < NUM_ROWS; i++) {
+        if (col_hashes[i] != row_hashes[i]) {
+            printf("    MISMATCH row %d: col=0x%lx row=0x%lx\n",
+                   i, col_hashes[i], row_hashes[i]);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* ---- Test: multi-column row-form ---- */
+static int test_row_multi_col() {
+    /* Row: 32 bytes, col0 int32 at offset 0, col1 int64 at offset 8,
+     * null flags at bytes 4 and 24 respectively */
+    const int32_t NUM_ROWS = 3;
+    char rows_data[NUM_ROWS][32];
+    const char* rows[NUM_ROWS];
+    uint64_t hashes[NUM_ROWS];
+    int32_t a[NUM_ROWS] = {100, 200, 300};
+    int64_t b[NUM_ROWS] = {1000, 2000, 3000};
+
+    OmniSubOpRowColInfo cols[2] = {
+        {
+            .col_type = OMNI_SUBOP_COL_FIXED,
+            .element_size = 4,
+            .offset = 0,
+            .null_byte = 4,
+            .null_mask = 1,
+        },
+        {
+            .col_type = OMNI_SUBOP_COL_FIXED,
+            .element_size = 8,
+            .offset = 8,
+            .null_byte = 24,
+            .null_mask = 1,
+        },
+    };
+
+    for (int i = 0; i < NUM_ROWS; i++) {
+        memset(rows_data[i], 0, 32);
+        memcpy(rows_data[i] + 0, &a[i], 4);
+        memcpy(rows_data[i] + 8, &b[i], 8);
+        rows[i] = rows_data[i];
+    }
+
+    OmniSubOpHashRowsArgs args = {
+        .rows = rows,
+        .num_rows = NUM_ROWS,
+        .num_keys = 2,
+        .cols = cols,
+        .algo = OMNI_SUBOP_HASH_XXH3,
+        .hashes = hashes,
+    };
+    OmniSubOpHashKeysResult result = {0};
+    int32_t ret = omni_subop_hash_keys_rows_batch(&args, &result);
+    if (ret != OMNI_SUBOP_OK) return 0;
+
+    /* Different (a, b) pairs should produce different hashes */
+    if (hashes[0] == hashes[1] || hashes[1] == hashes[2] ||
+        hashes[0] == hashes[2]) return 0;
+    return 1;
+}
+
+/* ---- Test: zero rows ---- */
+static int test_row_zero_rows() {
+    OmniSubOpRowColInfo cols[1] = {
+        { .col_type = OMNI_SUBOP_COL_FIXED, .element_size = 8,
+          .offset = 0, .null_byte = 8, .null_mask = 1 },
+    };
+    OmniSubOpHashRowsArgs args = {
+        .rows = NULL,
+        .num_rows = 0,
+        .num_keys = 1,
+        .cols = cols,
+        .algo = OMNI_SUBOP_HASH_XXH3,
+        .hashes = NULL,
+    };
+    OmniSubOpHashKeysResult result = {0};
+    int32_t ret = omni_subop_hash_keys_rows_batch(&args, &result);
+    return ret == OMNI_SUBOP_OK && result.packed_rows == 0;
+}
+
+/* ---- Test: error handling ---- */
+static int test_row_invalid_args() {
+    OmniSubOpHashKeysResult result = {0};
+
+    /* NULL args */
+    if (omni_subop_hash_keys_rows_batch(NULL, &result) != OMNI_SUBOP_ERR_INVALID_ARG)
+        return 0;
+
+    /* NULL rows with num_rows > 0 */
+    OmniSubOpRowColInfo cols[1] = {
+        { .col_type = OMNI_SUBOP_COL_FIXED, .element_size = 8,
+          .offset = 0, .null_byte = 8, .null_mask = 1 },
+    };
+    OmniSubOpHashRowsArgs args = {0};
+    args.num_rows = 1;
+    args.num_keys = 1;
+    args.cols = cols;
+    args.rows = NULL;
+    args.hashes = (uint64_t[1]){0};
+    args.algo = OMNI_SUBOP_HASH_XXH3;
+    if (omni_subop_hash_keys_rows_batch(&args, &result) != OMNI_SUBOP_ERR_INVALID_ARG)
+        return 0;
+
+    return 1;
+}
+
+/* ---- Main ---- */
+int main(void) {
+    printf("=== hash_keys_rows_batch_test ===\n");
+
+    TEST(test_row_single_i64);
+    TEST(test_row_nulls);
+    TEST(test_col_vs_row_consistency);
+    TEST(test_row_multi_col);
+    TEST(test_row_zero_rows);
+    TEST(test_row_invalid_args);
+
+    printf("\n=== Results: %d/%d passed", tests_pass, tests_run);
+    if (tests_fail > 0) printf(" (%d FAILED)", tests_fail);
+    printf(" ===\n");
+    return tests_fail > 0 ? 1 : 0;
+}
