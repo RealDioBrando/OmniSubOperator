@@ -15,13 +15,13 @@ OSUB="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 [ -f "$VELOX_SO" ] || { echo "ERROR: libvelox.so not found at $VELOX_SO"; exit 1; }
 
-g++ -O3 -DNDEBUG -DOMNI_SUBOP_BUILDING -DOMNI_SUBOP_INLINE_CORE \
-  -I"${OSUB}" -I"${OSUB}/kernel" \
+g++ -O3 -DNDEBUG -DOMNI_SUBOP_BUILD -DOMNI_SUBOP_INLINE_CORE \
+  -I"${OSUB}/src" \
   -I"${VEP}" -I"${VEP}/_build/release" \
   -isystem "${VEP}/velox" -isystem "${VEP}/velox/external" \
   "${OSUB}/tests/hash_velox_adapter_test.cpp" \
-  "${OSUB}/kernel/hash_keys_batch.cpp" \
-  "${OSUB}/kernel/hash_keys_rows_batch.cpp" \
+  "${OSUB}/src/kernel/hash_keys_batch.cpp" \
+  "${OSUB}/src/kernel/hash_keys_rows_batch.cpp" \
   -L"$(dirname "${VELOX_SO}")" -Wl,-rpath,"$(dirname "${VELOX_SO}")" \
   -Wl,--allow-shlib-undefined \
   -L/usr/local/lib64 -lfmt \

@@ -12,7 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "hash_keys_batch.h"
+#include "kernel/hash_keys_batch.h"
 
 /* ---- Test helpers ---- */
 static int tests_run = 0;

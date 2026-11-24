@@ -14,7 +14,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "export.h"
+#include "kernel/common/export.h"
 #include "version.h"
 #include "hash_keys_batch.h"  /* Shares ColType, Algo, Combine, Result */
 

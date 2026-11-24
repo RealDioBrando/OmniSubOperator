@@ -14,7 +14,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "export.h"
+#include "kernel/common/error_code.h"
+#include "kernel/common/export.h"
 #include "version.h"
 
 #ifdef __cplusplus
@@ -97,13 +98,6 @@ typedef struct OmniSubOpHashKeysResult {
     uint32_t   constant_hits;  /* Constant-column optimization hits */
     uint32_t   dictionary_hits;/* Dictionary-cache optimization hits */
 } OmniSubOpHashKeysResult;
-
-/* ---- Error codes ---- */
-enum {
-    OMNI_SUBOP_OK               =  0,
-    OMNI_SUBOP_ERR_INVALID_ARG  = -1,
-    OMNI_SUBOP_ERR_UNSUPPORTED  = -5,  /* Defensive: adapter misjudged coverage */
-};
 
 /*
  * Hashes num_keys key columns for num_rows rows into hashes[].
