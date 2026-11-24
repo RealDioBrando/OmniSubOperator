@@ -116,10 +116,11 @@ void buildReference(const std::vector<std::vector<std::string>>& varlenCols,
 }
 
 void hashWithKernel(const OmniSubOpKeyColumn* keys, int32_t numKeys,
-                    int32_t numRows, std::vector<uint64_t>& out) {
+                    int32_t numRows, std::vector<uint64_t>& out,
+                    const uint8_t* activeRows = nullptr) {
     OmniSubOpHashKeysArgs args = {};
     args.num_rows = numRows;
-    args.active_rows = nullptr;
+    args.active_rows = activeRows;
     args.keys = keys;
     args.num_keys = numKeys;
     args.algo = OMNI_SUBOP_HASH_XXH3;
@@ -204,6 +205,76 @@ void runScenario(memory::MemoryPool* pool,
     }
 }
 
+/* Sparse-selection regression (PR review: the plugin dropped the row mask
+ * and the adapter expanded unselected rows). Asserts the plugin contract:
+ * selected rows hash identically to the dense run, and unselected output
+ * slots keep their pre-existing values. */
+void runSparseScenario(memory::MemoryPool* pool) {
+    using omni_subop::velox_adapter::MaterializeRowMask;
+    const int32_t rows = 9; /* 9 rows -> mask spans 2 bytes */
+    const uint64_t sentinel = 0xDEADBEEFCAFEULL;
+    std::vector<std::vector<std::string>> varlenCols{
+        {"r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"}};
+    std::vector<int32_t> ints{10, 11, 12, 13, 14, 15, 16, 17, 18};
+    const int32_t numKeys = 2;
+
+    /* Sparse selection: rows {1, 3, 8} — end() must cover the full range
+     * the kernel hashes (num_rows == mask coverage is the plugin/kernel
+     * contract; selecting row 8 keeps end() == 9 so the mask spans both
+     * bytes). */
+    SelectivityVector sel(rows, false);
+    sel.setValid(1, true);
+    sel.setValid(3, true);
+    sel.setValid(8, true);
+    sel.updateBounds();
+
+    std::vector<std::unique_ptr<VectorHasher>> hashers;
+    std::vector<VectorPtr> inputs;
+    hashers.push_back(VectorHasher::create(VARCHAR(), (column_index_t)0));
+    inputs.push_back(makeStringVector(pool, varlenCols[0]));
+    hashers.back()->decode(*inputs.back(), sel);
+    hashers.push_back(VectorHasher::create(INTEGER(), (column_index_t)1));
+    inputs.push_back(makeIntVector(pool, ints));
+    hashers.back()->decode(*inputs.back(), sel);
+
+    /* Adapter path under the sparse selection + masked kernel call. */
+    ColumnFormScratch scratch;
+    OmniSubOpCombine combine = OMNI_SUBOP_COMBINE_PACK_FIXED;
+    bool ok = FillKeyColumns(hashers, sel, scratch, combine);
+    ADAPTER_CHECK(ok, "sparse: FillKeyColumns returned false");
+
+    std::vector<uint8_t> maskBuf;
+    const uint8_t* mask = MaterializeRowMask(sel, maskBuf);
+    ADAPTER_CHECK(mask != nullptr, "sparse: mask materialized to null");
+
+    std::vector<uint64_t> sparseHashes(rows, sentinel);
+    hashWithKernel(scratch.columns.data(), numKeys, rows, sparseHashes,
+                   mask);
+
+    /* Reference: the same rows hashed densely (all selected). */
+    RefScratch ref;
+    buildReference(varlenCols, &ints, ref);
+    std::vector<uint64_t> refHashes(rows, 0);
+    hashWithKernel(ref.columns.data(), numKeys, rows, refHashes);
+
+    for (int32_t r = 0; r < rows; ++r) {
+        const bool selected = (r == 1 || r == 3 || r == 8);
+        if (selected) {
+            ADAPTER_CHECK(sparseHashes[r] == refHashes[r],
+                  "sparse: selected row %d hash %016llx != dense reference "
+                  "%016llx", (int)r,
+                  (unsigned long long)sparseHashes[r],
+                  (unsigned long long)refHashes[r]);
+        } else {
+            ADAPTER_CHECK(sparseHashes[r] == sentinel,
+                  "sparse: unselected row %d output slot was overwritten "
+                  "(%016llx != sentinel %016llx)", (int)r,
+                  (unsigned long long)sparseHashes[r],
+                  (unsigned long long)sentinel);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -239,8 +310,12 @@ int main() {
                 &yearsC,
                 "equal-content");
 
+    /* Scenario D: sparse selection — the row mask must reach the kernel;
+     * unselected output slots keep their pre-existing values. */
+    runSparseScenario(pool.get());
+
     if (g_failures == 0) {
-        printf("velox_adapter_test: ALL PASSED (3 scenarios)\n");
+        printf("velox_adapter_test: ALL PASSED (4 scenarios)\n");
         return 0;
     }
     printf("velox_adapter_test: %d FAILURES\n", g_failures);

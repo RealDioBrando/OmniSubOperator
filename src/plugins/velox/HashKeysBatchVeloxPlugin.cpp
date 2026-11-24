@@ -83,10 +83,13 @@ static bool HashKeysHookImpl(
         return false;
     }
 
-    /* Assemble args and call kernel */
+    /* Assemble args and call kernel. Sparse selection: pass the row mask
+     * so the kernel hashes only selected rows and leaves the unselected
+     * output slots untouched (dense path stays nullptr). */
+    std::vector<uint8_t> rowMask;
     OmniSubOpHashKeysArgs args = {};
     args.num_rows = rows.end();
-    args.active_rows = rows.isAllSelected() ? nullptr : nullptr;  /* TODO: bitmap */
+    args.active_rows = MaterializeRowMask(rows, rowMask);
     args.keys = scratch.columns.data();
     args.num_keys = (int32_t)hashers.size();
     args.algo = OMNI_SUBOP_HASH_XXH3;  /* Translate algo_tag → enum */

@@ -79,6 +79,29 @@ struct ColumnFormScratch {
     std::vector<OmniSubOpKeyColumn> columns;
 };
 
+/* Materialize a SelectivityVector into the kernel's active_rows bitmap
+ * (bit i = row i selected, LSB-first byte order). Only [0, end()) is
+ * considered so bits outside the selection range are explicitly zero.
+ * Shared by the plugin (kernel arg) and the adapter test — one source of
+ * truth for the row selection, per the PR review. */
+inline const uint8_t* MaterializeRowMask(
+        const facebook::velox::SelectivityVector& rows,
+        std::vector<uint8_t>& out) {
+    out.clear();
+    if (rows.isAllSelected()) {
+        return nullptr; /* dense fast path */
+    }
+    const int32_t numRows = static_cast<int32_t>(rows.end());
+    out.assign(static_cast<size_t>(numRows + 7) >> 3, 0);
+    for (int32_t i = 0; i < numRows; ++i) {
+        if (rows.isValid(i)) {
+            out[static_cast<size_t>(i) >> 3] |=
+                static_cast<uint8_t>(1u << (i & 7));
+        }
+    }
+    return out.data();
+}
+
 inline bool FillKeyColumns(
         const std::vector<std::unique_ptr<facebook::velox::exec::VectorHasher>>& hashers,
         const facebook::velox::SelectivityVector& rows,
@@ -92,6 +115,10 @@ inline bool FillKeyColumns(
     scratch.columns.assign(numKeys, OmniSubOpKeyColumn{});
     scratch.varlen_refs.resize(numKeys);
     scratch.prehashed.resize(numKeys);
+    /* Sparse selection: the varlen/pre-hash expansion loops skip
+     * unselected rows below (the kernel only reads selected rows via
+     * active_rows; expanding the skipped slots is wasted work). */
+    const bool sparseRows = !rows.isAllSelected();
     bool allFixed = true;
 
     for (int32_t i = 0; i < numKeys; ++i) {
@@ -123,12 +150,14 @@ inline bool FillKeyColumns(
             if (isConstant) {
                 /* data() holds a single constant StringView */
                 for (int32_t r = 0; r < rowsNum; ++r) {
+                    if (sparseRows && !rows.isValid(r)) continue;
                     refs[r].data = strViews[0].data();
                     refs[r].size = (uint32_t)strViews[0].size();
                 }
             } else {
                 /* flat: direct row values; dictionary: d.index(r) resolves */
                 for (int32_t r = 0; r < rowsNum; ++r) {
+                    if (sparseRows && !rows.isValid(r)) continue;
                     const auto& sv = isFlat ? strViews[r]
                                             : strViews[d.index(r)];
                     refs[r].data = sv.data();
@@ -148,6 +177,7 @@ inline bool FillKeyColumns(
             pre.resize(rowsNum);
             auto* base = d.base();
             for (int32_t r = 0; r < rowsNum; ++r) {
+                if (sparseRows && !rows.isValid(r)) continue;
                 /* d.index(r) resolves constant/dictionary/flat uniformly */
                 pre[r] = base->hashValueAt(d.index(r));
             }
