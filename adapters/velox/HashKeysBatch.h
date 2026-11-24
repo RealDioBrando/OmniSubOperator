@@ -65,10 +65,16 @@ inline bool IsCovered(const std::vector<facebook::velox::TypeKind>& keyKinds) {
  * Template: opDev buildXXHashColumnInfos (HashTable.cpp:744)
  * --------------------------------------------------------------------------- */
 struct ColumnFormScratch {
-    /* For varlen columns: OmniSubOpStringRef descriptor array */
-    std::vector<OmniSubOpStringRef> varlen_refs;
-    /* For complex columns: pre-hashed u64 array */
-    std::vector<uint64_t> prehashed;
+    /* For varlen columns: PER-COLUMN string descriptor arrays. Each column
+     * must own its own buffer — a single shared array would alias every
+     * varlen column onto the last one filled (the fill loop overwrites the
+     * buffer per column while all c.values keep pointing at it), collapsing
+     * multi-varlen keys onto one column's strings. Same structure as the
+     * omniruntime adapter's SerKeyScratch::varlenRefs. */
+    std::vector<std::vector<OmniSubOpStringRef>> varlen_refs;
+    /* For complex columns: PER-COLUMN pre-hashed u64 arrays (same aliasing
+     * constraint as varlen_refs). */
+    std::vector<std::vector<uint64_t>> prehashed;
     /* KeyColumn array (owned here to keep pointers alive) */
     std::vector<OmniSubOpKeyColumn> columns;
 };
@@ -84,6 +90,8 @@ inline bool FillKeyColumns(
 
     const int32_t numKeys = (int32_t)hashers.size();
     scratch.columns.assign(numKeys, OmniSubOpKeyColumn{});
+    scratch.varlen_refs.resize(numKeys);
+    scratch.prehashed.resize(numKeys);
     bool allFixed = true;
 
     for (int32_t i = 0; i < numKeys; ++i) {
@@ -103,45 +111,47 @@ inline bool FillKeyColumns(
         if (kind == TypeKind::VARCHAR || kind == TypeKind::VARBINARY) {
             /* Varlen columns are translated to a ROW-MAJOR descriptor array
              * (adapter resolves constant/dictionary; the kernel reads
-             * entry [i] with a flat layout). */
+             * entry [i] with a flat layout). Per-column buffer. */
             c.col_type = OMNI_SUBOP_COL_VARLEN;
             c.element_size = 0;
             c.layout = OMNI_SUBOP_KEY_FLAT;
             allFixed = false;
-            scratch.varlen_refs.resize(rowsNum);
+            auto& refs = scratch.varlen_refs[i];
+            refs.resize(rowsNum);
             const auto* strViews =
                 reinterpret_cast<const StringView*>(d.data<char>());
             if (isConstant) {
                 /* data() holds a single constant StringView */
                 for (int32_t r = 0; r < rowsNum; ++r) {
-                    scratch.varlen_refs[r].data = strViews[0].data();
-                    scratch.varlen_refs[r].size = (uint32_t)strViews[0].size();
+                    refs[r].data = strViews[0].data();
+                    refs[r].size = (uint32_t)strViews[0].size();
                 }
             } else {
                 /* flat: direct row values; dictionary: d.index(r) resolves */
                 for (int32_t r = 0; r < rowsNum; ++r) {
                     const auto& sv = isFlat ? strViews[r]
                                             : strViews[d.index(r)];
-                    scratch.varlen_refs[r].data = sv.data();
-                    scratch.varlen_refs[r].size = (uint32_t)sv.size();
+                    refs[r].data = sv.data();
+                    refs[r].size = (uint32_t)sv.size();
                 }
             }
-            c.values = scratch.varlen_refs.data();
+            c.values = refs.data();
         } else if (kind == TypeKind::ROW || kind == TypeKind::ARRAY ||
                    kind == TypeKind::MAP) {
             /* Complex columns are pre-hashed to a ROW-MAJOR u64 array
-             * (same call as opDev xxhashMixedColumns Phase1). */
+             * (same call as opDev xxhashMixedColumns Phase1). Per-column. */
             c.col_type = OMNI_SUBOP_COL_PREHASHED;
             c.element_size = 0;
             c.layout = OMNI_SUBOP_KEY_FLAT;
             allFixed = false;
-            scratch.prehashed.resize(rowsNum);
+            auto& pre = scratch.prehashed[i];
+            pre.resize(rowsNum);
             auto* base = d.base();
             for (int32_t r = 0; r < rowsNum; ++r) {
                 /* d.index(r) resolves constant/dictionary/flat uniformly */
-                scratch.prehashed[r] = base->hashValueAt(d.index(r));
+                pre[r] = base->hashValueAt(d.index(r));
             }
-            c.values = scratch.prehashed.data();
+            c.values = pre.data();
         } else {
             /* Fixed-width: zero-copy tri-form (opDev ci.rawData /
              * ci.indices) — dictionary resolution stays in the kernel. */
