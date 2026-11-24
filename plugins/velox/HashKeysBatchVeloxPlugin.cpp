@@ -79,7 +79,7 @@ static bool HashKeysHookImpl(
     /* Translate hashers → KeyColumn[] */
     ColumnFormScratch scratch;
     OmniSubOpCombine combine;
-    if (!FillKeyColumns(hashers, scratch, combine)) {
+    if (!FillKeyColumns(hashers, rows, scratch, combine)) {
         return false;
     }
 

@@ -75,6 +75,7 @@ struct ColumnFormScratch {
 
 inline bool FillKeyColumns(
         const std::vector<std::unique_ptr<facebook::velox::exec::VectorHasher>>& hashers,
+        const facebook::velox::SelectivityVector& rows,
         ColumnFormScratch& scratch,
         OmniSubOpCombine& out_combine) {
 
@@ -161,9 +162,14 @@ inline bool FillKeyColumns(
             }
         }
 
-        /* Null bitmap (velox null bits: 1 = null, matches the C ABI) */
+        /* Null bitmap (velox null bits: 1 = null, matches the C ABI).
+         * nulls() MUST be called with the same rows argument decode() used
+         * (velox asserts partialRowsDecoded_ == (rows != nullptr)); pass the
+         * hook's SelectivityVector through. nulls() is non-const, hence the
+         * const_cast (same as opDev's buildXXHashColumnInfos). */
         if (d.mayHaveNulls()) {
-            c.nulls = reinterpret_cast<const uint8_t*>(d.nulls());
+            c.nulls = reinterpret_cast<const uint8_t*>(
+                const_cast<facebook::velox::DecodedVector&>(d).nulls(&rows));
             c.has_nulls = 1;
         }
     }
