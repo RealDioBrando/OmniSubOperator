@@ -24,6 +24,17 @@ int32_t omni_subop_hash_keys_rows_batch(
         return OMNI_SUBOP_ERR_UNSUPPORTED;
     }
 
+    /* Non-FIXED columns require the adapter pre-hash matrix (varlen is
+     * normalized by the adapter, complex is pre-hashed there — design doc
+     * §6.4.3). Fail fast instead of producing hashes that cannot match the
+     * column form. */
+    for (int32_t c = 0; c < args->num_keys; c++) {
+        if (args->cols[c].col_type != OMNI_SUBOP_COL_FIXED &&
+            !args->prehashed) {
+            return OMNI_SUBOP_ERR_INVALID_ARG;
+        }
+    }
+
     /* Initialize result */
     result->abi_version = OMNI_SUBOP_ABI_VERSION;
     result->packed_rows = 0;

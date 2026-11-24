@@ -14,6 +14,7 @@
 
 #include "hash_keys_rows_batch.h"
 #include "hash_keys_batch.h"  /* For column-form comparison */
+#include "hash_primitives.h"  /* For adapter-math replication in tests */
 
 static int tests_run = 0;
 static int tests_pass = 0;
@@ -290,6 +291,223 @@ static int test_row_invalid_args() {
     return 1;
 }
 
+/* ---- Test: mixed schema (fixed + varlen) column-vs-row consistency
+ * via the adapter pre-hash matrix (design §6.4.3: the adapter pre-hashes
+ * varlen columns with the same XXH3-over-string-bytes math as the column
+ * form's PER_COLUMN path). ---- */
+static int test_row_mixed_matrix_consistency() {
+    const int32_t NUM_ROWS = 4;
+    int32_t a[NUM_ROWS] = {1, 2, 3, 4};
+    const char* strs[NUM_ROWS] = {"alpha", "beta", "gamma", "delta"};
+    size_t str_lens[NUM_ROWS] = {5, 4, 5, 5};
+    uint64_t col_hashes[NUM_ROWS];
+    uint64_t row_hashes[NUM_ROWS];
+
+    /* Column form: PER_COLUMN with FIXED i32 + VARLEN StringRef columns */
+    OmniSubOpStringRef refs[NUM_ROWS];
+    for (int i = 0; i < NUM_ROWS; i++) {
+        refs[i].data = strs[i];
+        refs[i].size = (uint32_t)str_lens[i];
+    }
+    OmniSubOpKeyColumn cols[2] = {
+        {
+            .col_type = OMNI_SUBOP_COL_FIXED,
+            .element_size = 4,
+            .layout = OMNI_SUBOP_KEY_FLAT,
+            .values = a,
+            .indices = NULL, .dict_size = 0, .nulls = NULL, .has_nulls = 0,
+        },
+        {
+            .col_type = OMNI_SUBOP_COL_VARLEN,
+            .element_size = 0,
+            .layout = OMNI_SUBOP_KEY_FLAT,
+            .values = refs,
+            .indices = NULL, .dict_size = 0, .nulls = NULL, .has_nulls = 0,
+        },
+    };
+    OmniSubOpHashKeysArgs col_args = {
+        .num_rows = NUM_ROWS,
+        .active_rows = NULL,
+        .keys = cols,
+        .num_keys = 2,
+        .algo = OMNI_SUBOP_HASH_XXH3,
+        .combine = OMNI_SUBOP_COMBINE_PER_COLUMN,
+        .hashes = col_hashes,
+    };
+    OmniSubOpHashKeysResult col_result = {0};
+    if (omni_subop_hash_keys_batch(&col_args, &col_result) != OMNI_SUBOP_OK)
+        return 0;
+
+    /* Row form: i32 at offset 0 (null byte 4), varlen at offset 8
+     * (null byte 5, mask 1). The kernel reads the varlen column from the
+     * adapter matrix; the row slot content is unused. */
+    char rows_data[NUM_ROWS][16];
+    const char* rows[NUM_ROWS];
+    OmniSubOpRowColInfo row_cols[2] = {
+        {
+            .col_type = OMNI_SUBOP_COL_FIXED,
+            .element_size = 4,
+            .offset = 0,
+            .null_byte = 4,
+            .null_mask = 1,
+        },
+        {
+            .col_type = OMNI_SUBOP_COL_VARLEN,
+            .element_size = 0,
+            .offset = 8,
+            .null_byte = 5,
+            .null_mask = 1,
+        },
+    };
+    /* Adapter pre-hash matrix: varlen entries = XXH3 over string bytes
+     * (exactly what the velox adapter computes via contiguousString) */
+    uint64_t matrix[NUM_ROWS * 2];
+    for (int i = 0; i < NUM_ROWS; i++) {
+        memset(rows_data[i], 0, 16);
+        memcpy(rows_data[i] + 0, &a[i], 4);
+        rows[i] = rows_data[i];
+        matrix[i * 2 + 0] = 0;  /* unused for FIXED columns */
+        matrix[i * 2 + 1] = omni_subop_xxh3_64(strs[i], str_lens[i]);
+    }
+
+    OmniSubOpHashRowsArgs row_args = {
+        .rows = rows,
+        .num_rows = NUM_ROWS,
+        .num_keys = 2,
+        .cols = row_cols,
+        .prehashed = matrix,
+        .algo = OMNI_SUBOP_HASH_XXH3,
+        .hashes = row_hashes,
+    };
+    OmniSubOpHashKeysResult row_result = {0};
+    if (omni_subop_hash_keys_rows_batch(&row_args, &row_result) != OMNI_SUBOP_OK)
+        return 0;
+
+    for (int i = 0; i < NUM_ROWS; i++) {
+        if (col_hashes[i] != row_hashes[i]) {
+            printf("    MISMATCH row %d: col=0x%lx row=0x%lx\n",
+                   i, col_hashes[i], row_hashes[i]);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* ---- Test: non-FIXED column without the pre-hash matrix is refused
+ * (covered tables must never receive a hash that cannot match the
+ * column form — design §7 no-mixing). ---- */
+static int test_row_varlen_requires_matrix() {
+    const int32_t NUM_ROWS = 2;
+    char rows_data[NUM_ROWS][16];
+    const char* rows[NUM_ROWS];
+    uint64_t hashes[NUM_ROWS];
+
+    OmniSubOpRowColInfo cols[1] = {
+        {
+            .col_type = OMNI_SUBOP_COL_VARLEN,
+            .element_size = 0,
+            .offset = 0,
+            .null_byte = 8,
+            .null_mask = 1,
+        },
+    };
+    for (int i = 0; i < NUM_ROWS; i++) {
+        memset(rows_data[i], 0, 16);
+        rows[i] = rows_data[i];
+    }
+
+    OmniSubOpHashRowsArgs args = {
+        .rows = rows,
+        .num_rows = NUM_ROWS,
+        .num_keys = 1,
+        .cols = cols,
+        .prehashed = NULL,
+        .algo = OMNI_SUBOP_HASH_XXH3,
+        .hashes = hashes,
+    };
+    OmniSubOpHashKeysResult result = {0};
+    int32_t ret = omni_subop_hash_keys_rows_batch(&args, &result);
+    return ret == OMNI_SUBOP_ERR_INVALID_ARG;
+}
+
+/* ---- Test: wide all-fixed schema (total packed row > inline buffer)
+ * keeps PACK_FIXED math identical to the column form. ---- */
+static int test_row_wide_fixed_consistency() {
+    /* 16 columns x (1B flag + 16B value) = 272 bytes > 256 inline buffer */
+    enum { NCOLS = 16, ROW_SIZE = NCOLS * 17 };
+    const int32_t NUM_ROWS = 3;
+    static char rows_data[NUM_ROWS][ROW_SIZE];
+    const char* rows[NUM_ROWS];
+    uint64_t col_hashes[NUM_ROWS];
+    uint64_t row_hashes[NUM_ROWS];
+    /* Per-column row-major value arrays (FLAT layout reads values[i]) */
+    static uint8_t col_values[NCOLS][NUM_ROWS][16];
+
+    OmniSubOpKeyColumn cols[NCOLS];
+    OmniSubOpRowColInfo row_cols[NCOLS];
+    for (int c = 0; c < NCOLS; c++) {
+        memset(&cols[c], 0, sizeof(cols[c]));
+        cols[c].col_type = OMNI_SUBOP_COL_FIXED;
+        cols[c].element_size = 16;
+        cols[c].layout = OMNI_SUBOP_KEY_FLAT;
+        cols[c].values = &col_values[c][0][0];
+
+        memset(&row_cols[c], 0, sizeof(row_cols[c]));
+        row_cols[c].col_type = OMNI_SUBOP_COL_FIXED;
+        row_cols[c].element_size = 16;
+        row_cols[c].offset = c * 17;
+        row_cols[c].null_byte = c * 17 + 16;
+        row_cols[c].null_mask = 1;
+    }
+
+    for (int i = 0; i < NUM_ROWS; i++) {
+        memset(rows_data[i], 0, ROW_SIZE);
+        for (int c = 0; c < NCOLS; c++) {
+            /* deterministic distinct values per (row, col) */
+            for (int b = 0; b < 16; b++) {
+                col_values[c][i][b] = (uint8_t)(i * 31 + c * 7 + b);
+            }
+            memcpy(rows_data[i] + c * 17, col_values[c][i], 16);
+        }
+        rows[i] = rows_data[i];
+    }
+
+    OmniSubOpHashKeysArgs col_args = {
+        .num_rows = NUM_ROWS,
+        .active_rows = NULL,
+        .keys = cols,
+        .num_keys = NCOLS,
+        .algo = OMNI_SUBOP_HASH_XXH3,
+        .combine = OMNI_SUBOP_COMBINE_PACK_FIXED,
+        .hashes = col_hashes,
+    };
+    OmniSubOpHashKeysResult col_result = {0};
+    if (omni_subop_hash_keys_batch(&col_args, &col_result) != OMNI_SUBOP_OK)
+        return 0;
+
+    OmniSubOpHashRowsArgs row_args = {
+        .rows = rows,
+        .num_rows = NUM_ROWS,
+        .num_keys = NCOLS,
+        .cols = row_cols,
+        .prehashed = NULL,
+        .algo = OMNI_SUBOP_HASH_XXH3,
+        .hashes = row_hashes,
+    };
+    OmniSubOpHashKeysResult row_result = {0};
+    if (omni_subop_hash_keys_rows_batch(&row_args, &row_result) != OMNI_SUBOP_OK)
+        return 0;
+
+    for (int i = 0; i < NUM_ROWS; i++) {
+        if (col_hashes[i] != row_hashes[i]) {
+            printf("    MISMATCH row %d: col=0x%lx row=0x%lx\n",
+                   i, col_hashes[i], row_hashes[i]);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* ---- Main ---- */
 int main(void) {
     printf("=== hash_keys_rows_batch_test ===\n");
@@ -300,6 +518,9 @@ int main(void) {
     TEST(test_row_multi_col);
     TEST(test_row_zero_rows);
     TEST(test_row_invalid_args);
+    TEST(test_row_mixed_matrix_consistency);
+    TEST(test_row_varlen_requires_matrix);
+    TEST(test_row_wide_fixed_consistency);
 
     printf("\n=== Results: %d/%d passed", tests_pass, tests_run);
     if (tests_fail > 0) printf(" (%d FAILED)", tests_fail);

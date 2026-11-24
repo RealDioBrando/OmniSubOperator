@@ -277,7 +277,11 @@ static int32_t omni_subop_hash_rows_core(
     const char* const* rows = args->rows;
     uint64_t* hashes = args->hashes;
 
-    /* Check if all columns are fixed-width */
+    /* Schema classification. The row form must produce IDENTICAL hashes to
+     * the column form for the same table (col-vs-row consistency, design
+     * doc §6.6): all-fixed schemas use PACK_FIXED math in both forms,
+     * mixed schemas use PER_COLUMN math in both forms. The path choice
+     * below depends only on the schema, never on batch size. */
     int all_fixed = 1;
     int32_t total_row_size = 0;
     for (int32_t c = 0; c < num_keys; c++) {
@@ -288,9 +292,17 @@ static int32_t omni_subop_hash_rows_core(
         total_row_size += 1 + cols[c].element_size;
     }
 
-    if (all_fixed && total_row_size <= OMNI_SUBOP_INLINE_BUF_SIZE) {
-        /* Fast path: all fixed, stack buffer */
-        uint8_t buf[OMNI_SUBOP_INLINE_BUF_SIZE];
+    if (all_fixed) {
+        /* PACK_FIXED: pack [1B flag + value] per column per row -> XXH3.
+         * Stack buffer for narrow rows, heap for wide ones — same math. */
+        uint8_t stack_buf[OMNI_SUBOP_INLINE_BUF_SIZE];
+        uint8_t* buf = stack_buf;
+        uint8_t* heap_buf = NULL;
+        if (total_row_size > OMNI_SUBOP_INLINE_BUF_SIZE) {
+            heap_buf = (uint8_t*)malloc((size_t)total_row_size);
+            if (!heap_buf) return OMNI_SUBOP_ERR_INVALID_ARG;
+            buf = heap_buf;
+        }
         for (int32_t i = 0; i < num_rows; i++) {
             const char* row = rows[i];
             int32_t pos = 0;
@@ -308,47 +320,45 @@ static int32_t omni_subop_hash_rows_core(
             hashes[i] = omni_subop_xxh3_64(buf, pos);
             result->packed_rows++;
         }
-    } else {
-        /* General path: per-column hash + combine */
-        uint64_t stack_hashes[16];
-        uint64_t* per_col = (num_keys <= 16) ? stack_hashes
-            : (uint64_t*)malloc(sizeof(uint64_t) * num_keys);
-        if (!per_col) return OMNI_SUBOP_ERR_INVALID_ARG;
-
-        for (int32_t i = 0; i < num_rows; i++) {
-            const char* row = rows[i];
-            for (int32_t c = 0; c < num_keys; c++) {
-                const OmniSubOpRowColInfo* ci = &cols[c];
-                if ((row[ci->null_byte] & ci->null_mask) != 0) {
-                    per_col[c] = OMNI_SUBOP_NULL_COLUMN_HASH;
-                } else if (ci->col_type == OMNI_SUBOP_COL_FIXED) {
-                    per_col[c] = omni_subop_xxh3_64(row + ci->offset,
-                                                     ci->element_size);
-                } else if (ci->col_type == OMNI_SUBOP_COL_PREHASHED) {
-                    /* Read the pre-hashed u64 from the row's slot */
-                    per_col[c] = *(const uint64_t*)(row + ci->offset);
-                } else {
-                    /* VARLEN: read the string handle, hash the bytes.
-                     * In the velox adapter, this path receives a contiguous
-                     * string view (the adapter normalizes via
-                     * contiguousString before calling). The offset points
-                     * to a StringView-like structure. For simplicity here,
-                     * we treat it as a {ptr, size} pair. */
-                    /* NOTE: The actual varlen row-form path requires the
-                     * adapter to pass the contiguous string data. This is
-                     * handled at the adapter level. For now, this path
-                     * returns an error as a placeholder — the adapter
-                     * should convert varlen to PREHASHED for row-form. */
-                    per_col[c] = OMNI_SUBOP_NULL_COLUMN_HASH;
-                }
-            }
-            hashes[i] = omni_subop_xxh3_64(per_col,
-                                            sizeof(uint64_t) * num_keys);
-            result->packed_rows++;
-        }
-        if (per_col != stack_hashes) free(per_col);
+        if (heap_buf) free(heap_buf);
+        return OMNI_SUBOP_OK;
     }
 
+    /* Mixed schema: PER_COLUMN math — per column XXH3 (FIXED raw bytes,
+     * non-FIXED adapter pre-hash from the matrix), then XXH3 over the
+     * per-row hash array; null -> OMNI_SUBOP_NULL_COLUMN_HASH. Identical
+     * to the column form's PER_COLUMN path (design §6.4.3: varlen is
+     * normalized by the adapter, complex is pre-hashed by the adapter,
+     * kernel has zero callbacks). */
+    uint64_t stack_hashes[16];
+    uint64_t* per_col = (num_keys <= 16) ? stack_hashes
+        : (uint64_t*)malloc(sizeof(uint64_t) * num_keys);
+    if (!per_col) return OMNI_SUBOP_ERR_INVALID_ARG;
+
+    for (int32_t i = 0; i < num_rows; i++) {
+        const char* row = rows[i];
+        for (int32_t c = 0; c < num_keys; c++) {
+            const OmniSubOpRowColInfo* ci = &cols[c];
+            if ((row[ci->null_byte] & ci->null_mask) != 0) {
+                per_col[c] = OMNI_SUBOP_NULL_COLUMN_HASH;
+            } else if (ci->col_type == OMNI_SUBOP_COL_FIXED) {
+                per_col[c] = omni_subop_xxh3_64(row + ci->offset,
+                                                 ci->element_size);
+            } else if (args->prehashed) {
+                per_col[c] = args->prehashed[(size_t)i * num_keys + c];
+            } else {
+                /* Non-FIXED column without an adapter pre-hash matrix:
+                 * refuse rather than produce a hash that cannot match the
+                 * column form (same-table-same-source, design §7). */
+                if (per_col != stack_hashes) free(per_col);
+                return OMNI_SUBOP_ERR_INVALID_ARG;
+            }
+        }
+        hashes[i] = omni_subop_xxh3_64(per_col,
+                                        sizeof(uint64_t) * num_keys);
+        result->packed_rows++;
+    }
+    if (per_col != stack_hashes) free(per_col);
     return OMNI_SUBOP_OK;
 }
 

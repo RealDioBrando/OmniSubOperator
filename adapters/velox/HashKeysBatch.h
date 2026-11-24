@@ -1,7 +1,15 @@
 /*
  * OmniSubOperator - keyHasher micro-operator
  * velox adapter: translates engine hasher/vector types into C ABI
- * KeyColumn/RowColInfo, performs pure-schema coverage decision.
+ * KeyColumn/RowColInfo, performs pure-schema coverage decision, and
+ * normalizes/pre-hashes row-form varlen/complex columns (design doc
+ * §6.4.3: engine behavior stays in the adapter, kernel has zero
+ * callbacks).
+ *
+ * API calls verified against the subop_2026_1230_dev branch headers
+ * (DecodedVector::data<char>/nulls()/indices(), BaseVector::hashValueAt,
+ * HashStringAllocator::contiguousString/headerOf/prepareRead,
+ * ContainerRowSerde::hash) — same surface opDev uses in HashTable.cpp.
  *
  * This header is compiled into the velox plugin (or directly into the
  * engine when OMNI_SUBOP_ENABLED is used). It includes velox headers
@@ -22,9 +30,10 @@
 #include "velox/exec/RowContainer.h"
 #include "velox/exec/ContainerRowSerde.h"
 
-/* OmniSubOperator C ABI */
+/* OmniSubOperator C ABI + XXH3 primitive (same math as the kernel core) */
 #include "hash_keys_batch.h"
 #include "hash_keys_rows_batch.h"
+#include "hash_primitives.h"
 
 #include <string>
 #include <vector>
@@ -43,29 +52,17 @@ namespace velox_adapter {
 inline bool IsCovered(const std::vector<facebook::velox::TypeKind>& keyKinds) {
     using facebook::velox::TypeKind;
     for (auto kind : keyKinds) {
-        switch (kind) {
-            case TypeKind::VARCHAR:
-            case TypeKind::VARBINARY:
-            case TypeKind::ROW:
-            case TypeKind::ARRAY:
-            case TypeKind::MAP:
-                /* Handled types — covered */
-                continue;
-            default:
-                /* Everything else treated as fixed-width — covered.
-                 * Only UNKNOWN/INVALID fall through as non-key types. */
-                if (kind == TypeKind::UNKNOWN) {
-                    return false;
-                }
-                continue;
+        if (kind == TypeKind::UNKNOWN) {
+            return false;
         }
+        /* VARLEN / ROW / ARRAY / MAP / all fixed-width kinds: covered */
     }
     return true;
 }
 
 /* ---------------------------------------------------------------------------
  * Column-form translation: hashers → KeyColumn[]
- * Template: opDev buildXXHashColumnInfos (HashTable.cpp:734)
+ * Template: opDev buildXXHashColumnInfos (HashTable.cpp:744)
  * --------------------------------------------------------------------------- */
 struct ColumnFormScratch {
     /* For varlen columns: OmniSubOpStringRef descriptor array */
@@ -85,71 +82,89 @@ inline bool FillKeyColumns(
     using facebook::velox::exec::VectorHasher;
 
     const int32_t numKeys = (int32_t)hashers.size();
-    scratch.columns.resize(numKeys);
+    scratch.columns.assign(numKeys, OmniSubOpKeyColumn{});
     bool allFixed = true;
 
     for (int32_t i = 0; i < numKeys; ++i) {
         auto& d = hashers[i]->decodedVector();
         auto& c = scratch.columns[i];
         auto kind = d.base()->typeKind();
+        const int32_t rowsNum = d.size();
+        const bool isConstant = d.isConstantMapping();
+        const bool isFlat = d.isIdentityMapping();
+
+        c.values = nullptr;
+        c.indices = nullptr;
+        c.dict_size = 0;
+        c.nulls = nullptr;
+        c.has_nulls = 0;
 
         if (kind == TypeKind::VARCHAR || kind == TypeKind::VARBINARY) {
+            /* Varlen columns are translated to a ROW-MAJOR descriptor array
+             * (adapter resolves constant/dictionary; the kernel reads
+             * entry [i] with a flat layout). */
             c.col_type = OMNI_SUBOP_COL_VARLEN;
+            c.element_size = 0;
+            c.layout = OMNI_SUBOP_KEY_FLAT;
             allFixed = false;
-            /* Translate StringView array → OmniSubOpStringRef array.
-             * Column-form strings are always contiguous (StringView either
-             * is inline or points to a contiguous buffer). */
-            const int32_t numRows = d.size();
-            scratch.varlen_refs.resize(numRows);
+            scratch.varlen_refs.resize(rowsNum);
             const auto* strViews =
-                reinterpret_cast<const StringView*>(d.data<void>());
-            for (int32_t r = 0; r < numRows; ++r) {
-                scratch.varlen_refs[r].data = strViews[r].data();
-                scratch.varlen_refs[r].size = (uint32_t)strViews[r].size();
+                reinterpret_cast<const StringView*>(d.data<char>());
+            if (isConstant) {
+                /* data() holds a single constant StringView */
+                for (int32_t r = 0; r < rowsNum; ++r) {
+                    scratch.varlen_refs[r].data = strViews[0].data();
+                    scratch.varlen_refs[r].size = (uint32_t)strViews[0].size();
+                }
+            } else {
+                /* flat: direct row values; dictionary: d.index(r) resolves */
+                for (int32_t r = 0; r < rowsNum; ++r) {
+                    const auto& sv = isFlat ? strViews[r]
+                                            : strViews[d.index(r)];
+                    scratch.varlen_refs[r].data = sv.data();
+                    scratch.varlen_refs[r].size = (uint32_t)sv.size();
+                }
             }
             c.values = scratch.varlen_refs.data();
-            c.element_size = 0;
         } else if (kind == TypeKind::ROW || kind == TypeKind::ARRAY ||
                    kind == TypeKind::MAP) {
+            /* Complex columns are pre-hashed to a ROW-MAJOR u64 array
+             * (same call as opDev xxhashMixedColumns Phase1). */
             c.col_type = OMNI_SUBOP_COL_PREHASHED;
+            c.element_size = 0;
+            c.layout = OMNI_SUBOP_KEY_FLAT;
             allFixed = false;
-            /* Pre-hash complex types via engine's virtual call.
-             * Matches opDev xxhashMixedColumns Phase1 (hashValueAt). */
-            const int32_t numRows = d.size();
-            scratch.prehashed.resize(numRows);
+            scratch.prehashed.resize(rowsNum);
             auto* base = d.base();
-            for (int32_t r = 0; r < numRows; ++r) {
+            for (int32_t r = 0; r < rowsNum; ++r) {
+                /* d.index(r) resolves constant/dictionary/flat uniformly */
                 scratch.prehashed[r] = base->hashValueAt(d.index(r));
             }
             c.values = scratch.prehashed.data();
-            c.element_size = 0;
         } else {
+            /* Fixed-width: zero-copy tri-form (opDev ci.rawData /
+             * ci.indices) — dictionary resolution stays in the kernel. */
             c.col_type = OMNI_SUBOP_COL_FIXED;
             c.element_size =
                 (int32_t)d.base()->type()->cppSizeInBytes();
+            if (isConstant) {
+                c.layout = OMNI_SUBOP_KEY_CONSTANT;
+                c.values = d.data<char>();
+            } else if (isFlat) {
+                c.layout = OMNI_SUBOP_KEY_FLAT;
+                c.values = d.data<char>();
+            } else {
+                c.layout = OMNI_SUBOP_KEY_DICTIONARY;
+                c.values = d.data<char>();      /* dict body */
+                c.indices = d.indices();
+                c.dict_size = (int32_t)d.base()->size();
+            }
         }
 
-        /* Layout: constant / flat / dictionary (tri-form) */
-        if (d.isConstantMapping()) {
-            c.layout = OMNI_SUBOP_KEY_CONSTANT;
-            c.values = d.data<void>();
-        } else if (d.isIdentityMapping()) {
-            c.layout = OMNI_SUBOP_KEY_FLAT;
-            c.values = d.data<void>();
-        } else {
-            c.layout = OMNI_SUBOP_KEY_DICTIONARY;
-            c.indices = d.indices();
-            c.values = d.base()->data<void>();
-            c.dict_size = (int32_t)d.base()->size();
-        }
-
-        /* Null bitmap (polarity normalized to 1 = null) */
+        /* Null bitmap (velox null bits: 1 = null, matches the C ABI) */
         if (d.mayHaveNulls()) {
             c.nulls = reinterpret_cast<const uint8_t*>(d.nulls());
             c.has_nulls = 1;
-        } else {
-            c.nulls = nullptr;
-            c.has_nulls = 0;
         }
     }
 
@@ -160,16 +175,13 @@ inline bool FillKeyColumns(
 
 /* ---------------------------------------------------------------------------
  * Row-form translation: RowContainer → RowColInfo[]
- * Template: opDev buildXXHashRowColInfos (HashTable.cpp:1351)
+ * Template: opDev buildXXHashRowColInfos (HashTable.cpp:1380)
  * --------------------------------------------------------------------------- */
 struct RowFormScratch {
     std::vector<OmniSubOpRowColInfo> columns;
-    /* For varlen rows: contiguous string scratch buffers */
-    std::vector<std::string> string_scratch;
-    /* For varlen rows: contiguous descriptors (pointers into scratch) */
-    std::vector<OmniSubOpStringRef> varlen_refs;
-    /* For complex rows: pre-hashed u64 values */
-    std::vector<uint64_t> prehashed;
+    /* Pre-hash matrix for non-FIXED columns (row-major num_rows × num_keys);
+     * empty when all columns are fixed-width. */
+    std::vector<uint64_t> prehash_matrix;
 };
 
 inline bool FillRowColInfos(
@@ -180,7 +192,7 @@ inline bool FillRowColInfos(
     using namespace facebook::velox;
     using facebook::velox::exec::RowContainer;
 
-    scratch.columns.resize(numKeys);
+    scratch.columns.assign(numKeys, OmniSubOpRowColInfo{});
     for (int32_t i = 0; i < numKeys; ++i) {
         auto column = container->columnAt(i);
         auto kind = container->columnTypes()[i]->kind();
@@ -194,7 +206,7 @@ inline bool FillRowColInfos(
                    kind == TypeKind::MAP) {
             ci.col_type = OMNI_SUBOP_COL_PREHASHED;
             ci.element_size = 0;
-            ci.offset = column.offset();  /* points to a u64 slot or handle */
+            ci.offset = column.offset();
         } else {
             ci.col_type = OMNI_SUBOP_COL_FIXED;
             ci.element_size =
@@ -213,23 +225,24 @@ inline bool FillRowColInfos(
  * Called per-row for varlen columns to ensure contiguous string data.
  * Uses HashStringAllocator::contiguousString (same call as opDev).
  * --------------------------------------------------------------------------- */
-inline OmniSubOpStringRef NormalizeRowString(
+inline facebook::velox::StringView NormalizeRowStringView(
         const char* row,
         const OmniSubOpRowColInfo& ci,
         std::string& scratch) {
-    /* Read the StringView from the row */
     const auto* sv =
-        reinterpret_cast<const StringView*>(row + ci.offset);
+        reinterpret_cast<const facebook::velox::StringView*>(row + ci.offset);
     /* Normalize: nearly always zero-copy, copies only non-contiguous */
-    auto contiguous =
-        HashStringAllocator::contiguousString(*sv, scratch);
-    return {contiguous.data(), (uint32_t)contiguous.size()};
+    return facebook::velox::StringView(
+        facebook::velox::HashStringAllocator::contiguousString(*sv, scratch));
 }
 
 /* ---------------------------------------------------------------------------
  * Row-form complex pre-hash (design doc §6.4.3).
  * Uses ContainerRowSerde::hash via stream (same call as opDev
- * xxhashRowKeysBatch, HashTable.cpp:1440-1446).
+ * xxhashRowKeysBatch, HashTable.cpp:1452). Matches the column-form
+ * complex pre-hash for the same logical value (velox stores complex
+ * keys serialized in rows; VectorHasher/base hashValueAt and the serde
+ * hash agree by velox's own insert/rehash invariant).
  * --------------------------------------------------------------------------- */
 inline uint64_t PreHashRowComplex(
         const char* row,
@@ -237,9 +250,60 @@ inline uint64_t PreHashRowComplex(
         const facebook::velox::TypePtr& type) {
     const auto* view =
         reinterpret_cast<const std::string_view*>(row + ci.offset);
-    auto stream = HashStringAllocator::prepareRead(
-        HashStringAllocator::headerOf(view->data()));
-    return facebook::velox::exec::ContainerRowSerde::hash(*stream, type);
+    auto stream = facebook::velox::HashStringAllocator::prepareRead(
+        facebook::velox::HashStringAllocator::headerOf(view->data()));
+    return facebook::velox::exec::ContainerRowSerde::hash(*stream, type.get());
+}
+
+/* ---------------------------------------------------------------------------
+ * Row-form pre-hash matrix filling (design doc §6.4.3: varlen normalized
+ * by adapter, complex pre-hashed by adapter; kernel zero callbacks).
+ * After FillRowColInfos: for every non-FIXED column, compute the
+ * per-column hash of each row (same math as the column form's
+ * PER_COLUMN path) into scratch.prehash_matrix. Null rows are skipped —
+ * the kernel null-checks the row itself and applies
+ * OMNI_SUBOP_NULL_COLUMN_HASH.
+ * --------------------------------------------------------------------------- */
+inline void PreHashRowKeys(
+        char* const* rows,
+        int32_t numRows,
+        int32_t numKeys,
+        const facebook::velox::exec::RowContainer* container,
+        RowFormScratch& scratch) {
+
+    int32_t nonFixed = 0;
+    for (int32_t c = 0; c < numKeys; ++c) {
+        if (scratch.columns[c].col_type != OMNI_SUBOP_COL_FIXED) {
+            ++nonFixed;
+        }
+    }
+    if (nonFixed == 0) {
+        scratch.prehash_matrix.clear();
+        return;
+    }
+
+    scratch.prehash_matrix.assign((size_t)numRows * numKeys, 0);
+    std::string storage;
+    for (int32_t r = 0; r < numRows; ++r) {
+        const char* row = rows[r];
+        for (int32_t c = 0; c < numKeys; ++c) {
+            const auto& ci = scratch.columns[c];
+            if (ci.col_type == OMNI_SUBOP_COL_FIXED) {
+                continue;
+            }
+            if ((row[ci.null_byte] & ci.null_mask) != 0) {
+                continue;  /* kernel applies null hash itself */
+            }
+            if (ci.col_type == OMNI_SUBOP_COL_VARLEN) {
+                auto sv = NormalizeRowStringView(row, ci, storage);
+                scratch.prehash_matrix[(size_t)r * numKeys + c] =
+                    omni_subop_xxh3_64(sv.data(), sv.size());
+            } else {
+                scratch.prehash_matrix[(size_t)r * numKeys + c] =
+                    PreHashRowComplex(row, ci, container->columnTypes()[c]);
+            }
+        }
+    }
 }
 
 } /* namespace velox_adapter */

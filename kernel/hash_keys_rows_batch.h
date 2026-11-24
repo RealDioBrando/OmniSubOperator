@@ -29,9 +29,11 @@ typedef struct OmniSubOpRowColInfo {
     OmniSubOpColType  col_type;      /* FIXED / VARLEN / PREHASHED */
     int32_t           element_size;  /* FIXED only */
     int32_t           offset;        /* Column value's byte offset within the row.
-                                        VARLEN: string handle position (adapter
-                                        normalizes to contiguous before hashing).
-                                        PREHASHED: pre-hashed u64 slot offset. */
+                                        VARLEN: StringView position (adapter
+                                        normalizes + pre-hashes into the
+                                        prehashed matrix before hashing).
+                                        PREHASHED: complex value position
+                                        (adapter pre-hashes into the matrix). */
     int32_t           null_byte;     /* Null flag's byte offset within the row */
     uint8_t           null_mask;     /* Bit mask for the null flag */
 } OmniSubOpRowColInfo;
@@ -42,6 +44,15 @@ typedef struct OmniSubOpHashRowsArgs {
     int32_t                    num_rows;
     int32_t                    num_keys;
     const OmniSubOpRowColInfo* cols;     /* Per-column row layout */
+    /* Pre-hash matrix for non-FIXED columns (row-major num_rows x num_keys).
+     * The ADAPTER fills entries for VARLEN and complex columns: varlen via
+     * contiguous normalization + XXH3 over the string bytes, complex via the
+     * engine serde hash — both identical to the column-form PER_COLUMN math
+     * for the same key (design doc §6.4.3: engine behavior stays in the
+     * adapter, kernel has zero callbacks). Entries for null rows are unused
+     * (the kernel null-checks the row itself). Required whenever any column
+     * is not OMNI_SUBOP_COL_FIXED. */
+    const uint64_t*            prehashed;
     OmniSubOpHashAlgo          algo;     /* Same table-level state as column-form */
     uint64_t*                  hashes;   /* Output: at least num_rows */
 } OmniSubOpHashRowsArgs;

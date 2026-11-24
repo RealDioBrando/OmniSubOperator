@@ -142,6 +142,12 @@ static bool RowKeysHookImpl(
         return false;
     }
 
+    /* Pre-hash varlen/complex columns into the per-batch matrix
+     * (adapter-side normalization/pre-hash, design doc §6.4.3; the kernel
+     * has zero callbacks). Same math as the column form's PER_COLUMN
+     * path — covered-table rehash/erase stays same-source with insert. */
+    PreHashRowKeys(rows, (int32_t)numRows, numKeys, container, scratch);
+
     /* Assemble args and call kernel. Raw pointer + count across the seam
      * boundary (opDev-style, cf. xxhashRowKeysBatch): keeps folly::Range
      * out of the hook type — GCC12 + system folly hard-errors when the
@@ -151,6 +157,8 @@ static bool RowKeysHookImpl(
     args.num_rows = (int32_t)numRows;
     args.num_keys = numKeys;
     args.cols = scratch.columns.data();
+    args.prehashed = scratch.prehash_matrix.empty()
+        ? nullptr : scratch.prehash_matrix.data();
     args.algo = OMNI_SUBOP_HASH_XXH3;
     args.hashes = hashes;
 
