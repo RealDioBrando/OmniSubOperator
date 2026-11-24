@@ -35,5 +35,16 @@ set_target_properties(hash_keys_velox_plugin PROPERTIES
   PREFIX "lib"
 )
 
-# Don't link velox — symbols resolved from host
-target_link_libraries(hash_keys_velox_plugin PRIVATE dl)
+# Link against the host velox library: the JVM loads libvelox.so with
+# RTLD_LOCAL, so a plugin relying on lazy binding to "symbols resolved
+# from host" cannot see velox symbols at call time (symbol lookup error
+# kills the executor JVM). A DT_NEEDED dependency binds the plugin's
+# velox references directly; at runtime the loader matches the SONAME
+# against the already-loaded libvelox.so instance. Pass the full path to
+# the built libvelox.so via -DVELOX_LIBRARY=<dir>/libvelox.so.
+if(NOT DEFINED VELOX_LIBRARY OR NOT EXISTS "${VELOX_LIBRARY}")
+  message(FATAL_ERROR
+    "VELOX_LIBRARY must point to the host velox shared library "
+    "(e.g. <gluten>/cpp/build/releases/libvelox.so)")
+endif()
+target_link_libraries(hash_keys_velox_plugin PRIVATE dl "${VELOX_LIBRARY}")
