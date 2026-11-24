@@ -13,11 +13,11 @@ int32_t omni_subop_hash_keys_rows_batch(
 
     /* Validate args */
     if (!args || !result) return OMNI_SUBOP_ERR_INVALID_ARG;
+    if (args->num_rows == 0) return OMNI_SUBOP_OK;  /* Nothing to do */
     if (args->num_rows < 0 || args->num_keys < 1 || !args->rows ||
         !args->cols || !args->hashes) {
         return OMNI_SUBOP_ERR_INVALID_ARG;
     }
-    if (args->num_rows == 0) return OMNI_SUBOP_OK;
 
     /* Validate algo (only XXH3 this version) */
     if (args->algo != OMNI_SUBOP_HASH_XXH3) {

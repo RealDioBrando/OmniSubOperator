@@ -276,12 +276,13 @@ static int test_row_invalid_args() {
         { .col_type = OMNI_SUBOP_COL_FIXED, .element_size = 8,
           .offset = 0, .null_byte = 8, .null_mask = 1 },
     };
-    OmniSubOpHashRowsArgs args = {0};
+    uint64_t hash_buf[1] = {0};
+    OmniSubOpHashRowsArgs args = {};
     args.num_rows = 1;
     args.num_keys = 1;
     args.cols = cols;
     args.rows = NULL;
-    args.hashes = (uint64_t[1]){0};
+    args.hashes = hash_buf;
     args.algo = OMNI_SUBOP_HASH_XXH3;
     if (omni_subop_hash_keys_rows_batch(&args, &result) != OMNI_SUBOP_ERR_INVALID_ARG)
         return 0;

@@ -317,7 +317,7 @@ static int test_sparse_active_rows() {
     set_bit(active, 2);
     set_bit(active, 5);
     set_bit(active, 8);
-    uint64_t hashes[10];
+    uint64_t hashes[10] = {0};
 
     OmniSubOpKeyColumn col = {
         .col_type = OMNI_SUBOP_COL_FIXED,
@@ -384,16 +384,18 @@ static int test_invalid_args() {
         return 0;
 
     /* NULL keys with num_keys > 0 */
-    OmniSubOpHashKeysArgs args = {0};
+    uint64_t hash_buf[1] = {0};
+    OmniSubOpKeyColumn key_buf[1] = {};
+    OmniSubOpHashKeysArgs args = {};
     args.num_rows = 1;
     args.num_keys = 1;
     args.keys = NULL;
-    args.hashes = (uint64_t[1]){0};
+    args.hashes = hash_buf;
     if (omni_subop_hash_keys_batch(&args, &result) != OMNI_SUBOP_ERR_INVALID_ARG)
         return 0;
 
     /* Invalid algo */
-    args.keys = (OmniSubOpKeyColumn[1]){{0}};
+    args.keys = key_buf;
     args.algo = (OmniSubOpHashAlgo)99;
     if (omni_subop_hash_keys_batch(&args, &result) != OMNI_SUBOP_ERR_UNSUPPORTED)
         return 0;
