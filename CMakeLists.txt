@@ -63,3 +63,9 @@ install(TARGETS omni_subop LIBRARY DESTINATION lib)
 install(DIRECTORY kernel/ DESTINATION include
   FILES_MATCHING PATTERN "*.h"
 )
+# The omniruntime adapter is consumed by the OmniOperator engine build
+# (omni_subop_hash_hook.cpp includes it); it requires the engine headers on
+# the consumer side and is therefore never compiled here.
+install(DIRECTORY adapters/omniruntime/ DESTINATION include/adapters/omniruntime
+  FILES_MATCHING PATTERN "*.h"
+)
