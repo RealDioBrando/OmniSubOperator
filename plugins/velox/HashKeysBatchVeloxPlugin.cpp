@@ -186,19 +186,32 @@ void registerUdf() {
     /* Install both hooks into HashTable's seam. The seam (Block 2, velox
      * subop_2026_1230_dev) exposes extern "C" setters with stable names:
      *   omniSubOpSetHashKeysHook / omniSubOpSetRowKeysHook
-     * Resolved from the host process (velox library already loaded). */
+     * The host velox library is JNI-loaded with RTLD_LOCAL, so its symbols
+     * are outside the RTLD_DEFAULT scope — dlopen by SONAME returns the
+     * already-loaded handle and dlsym on it resolves (refcount bump only).
+     * This registerUdf itself runs from inside that very library's
+     * UdfLoader, so libvelox.so is guaranteed to be loaded already. */
     using facebook::velox::exec::HashKeysHook;
     using facebook::velox::exec::RowKeysHook;
 
+    void* velox = dlopen("libvelox.so", RTLD_LAZY);
+    if (velox == nullptr) {
+        fprintf(stderr,
+                "[OmniSubOperator] keyHasher plugin: host libvelox.so not "
+                "loaded yet — plugin inactive\n");
+        return;
+    }
+
     auto setColumnHook = reinterpret_cast<void (*)(HashKeysHook)>(
-        dlsym(RTLD_DEFAULT, "omniSubOpSetHashKeysHook"));
+        dlsym(velox, "omniSubOpSetHashKeysHook"));
     auto setRowHook = reinterpret_cast<void (*)(RowKeysHook)>(
-        dlsym(RTLD_DEFAULT, "omniSubOpSetRowKeysHook"));
+        dlsym(velox, "omniSubOpSetRowKeysHook"));
 
     if (setColumnHook == nullptr || setRowHook == nullptr) {
         fprintf(stderr,
                 "[OmniSubOperator] keyHasher plugin: seam setters not found "
-                "(velox without keyHasher seam?) — plugin inactive\n");
+                "in libvelox.so (velox without keyHasher seam?) — plugin "
+                "inactive\n");
         return;
     }
 
