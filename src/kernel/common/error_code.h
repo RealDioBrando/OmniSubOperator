@@ -28,6 +28,10 @@ enum {
     OMNI_SUBOP_ERR_SINK_UNSUPPORTED = -3,
     /* readMultiPiece returned a non-zero status. */
     OMNI_SUBOP_ERR_READ_FAILED = -4,
+    /* MD5 core detected an internal inconsistency that is not attributable to
+     * the caller or the accessor/sink. Added incrementally; the ESB codes
+     * above keep their published names and values. */
+    OMNI_SUBOP_ERR_INTERNAL = -5,
 };
 
 #endif // OMNI_SUBOP_ERROR_CODE_H
