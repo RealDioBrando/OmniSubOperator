@@ -39,7 +39,7 @@ endif()
 foreach(test_source IN LISTS OMNI_SUBOP_TEST_SOURCES)
     get_filename_component(test_name ${test_source} NAME_WE)
     add_executable(${test_name} ${test_source})
-    if(test_name STREQUAL "Md5BatchTest")
+    if(test_name MATCHES "^Md5Batch")
         target_sources(
             ${test_name} PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/kernel/Md5Context.cpp)
