@@ -93,6 +93,32 @@ if(NOT TARGET velox_exec)
 endif()
 
 # ---------------------------------------------------------------------------
+# int64 SUM plugin
+#
+# The SUM plugin resolves the host Velox seam setter with dlsym and links
+# libvelox only to bind against the already-loaded host library.
+if(VELOX_LIBRARY AND EXISTS "${VELOX_LIBRARY}")
+    set(OMNI_SUBOP_SUM_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../")
+    add_library(int64_sum_velox_plugin SHARED Int64SumVeloxPlugin.cpp)
+    target_compile_features(int64_sum_velox_plugin PRIVATE cxx_std_17)
+    target_include_directories(int64_sum_velox_plugin PRIVATE
+        "${OMNI_SUBOP_SUM_CORE_DIR}"
+        "${VELOX_ROOT}")
+    target_compile_definitions(int64_sum_velox_plugin PRIVATE
+        OMNI_SUBOP_BUILD OMNI_SUBOP_INLINE_CORE)
+    target_link_libraries(int64_sum_velox_plugin PRIVATE dl "${VELOX_LIBRARY}")
+    target_compile_options(int64_sum_velox_plugin PRIVATE -O3)
+    set_target_properties(int64_sum_velox_plugin
+        PROPERTIES PREFIX "lib"
+                   OUTPUT_NAME "int64_sum_velox_plugin"
+                   POSITION_INDEPENDENT_CODE ON)
+else()
+    message(STATUS
+        "int64_sum_velox_plugin skipped: pass -DVELOX_LIBRARY=<dir>/libvelox.so "
+        "to build it")
+endif()
+
+# ---------------------------------------------------------------------------
 # keyHasher plugin (hash_keys_velox_plugin)
 #
 # Loading scheme: a DT_NEEDED dependency on the host libvelox.so binds the
