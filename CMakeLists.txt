@@ -23,7 +23,7 @@ cmake_minimum_required(VERSION 3.14)
 
 project(
     omni_suboperator
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "Engine-agnostic micro-operators shared by native engines"
     LANGUAGES CXX)
 
@@ -32,7 +32,9 @@ list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 
 option(OMNI_SUBOP_BUILD_SHARED "Build libomni_subop as a shared library" ON)
 option(OMNI_SUBOP_BUILD_TESTS "Build standalone micro-operator tests" ON)
-option(OMNI_SUBOP_BUILD_VELOX_PLUGIN "Build the velox plugin .so" OFF)
+option(OMNI_SUBOP_BUILD_VELOX_PLUGIN "Build the optional Velox plugins" OFF)
+option(OMNI_SUBOP_BUILD_BENCHMARKS "Build standalone micro-operator benchmarks" OFF)
+option(OMNI_SUBOP_ENABLE_SVE "Compile the optional ARM SVE walker" OFF)
 
 if(OMNI_SUBOP_BUILD_SHARED)
     set(OMNI_SUBOP_LIBRARY_TYPE SHARED)
@@ -52,6 +54,20 @@ add_library(omni_subop::omni_subop ALIAS omni_subop)
 
 target_compile_features(omni_subop PUBLIC cxx_std_17)
 
+if(OMNI_SUBOP_ENABLE_SVE)
+    if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+        message(WARNING "OMNI_SUBOP_ENABLE_SVE is only supported on aarch64/arm64")
+    else()
+        include(CheckCXXCompilerFlag)
+        check_cxx_compiler_flag("-march=native" OMNI_SUBOP_COMPILER_SUPPORTS_MARCH_NATIVE)
+        if(OMNI_SUBOP_COMPILER_SUPPORTS_MARCH_NATIVE)
+            target_compile_options(omni_subop PUBLIC -march=native)
+        else()
+            target_compile_options(omni_subop PUBLIC -march=armv8.2-a+sve)
+        endif()
+    endif()
+endif()
+
 # The repository layout is preserved on install
 # (<prefix>/include/kernel/..., <prefix>/include/adapters/...), so engines
 # include "kernel/extract_strings_batch.h" / "adapters/<engine>/...".
@@ -60,6 +76,7 @@ target_include_directories(
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 
+target_compile_definitions(omni_subop PRIVATE OMNI_SUBOP_VERSION_STRING="${PROJECT_VERSION}")
 if(OMNI_SUBOP_BUILD_SHARED)
     target_compile_definitions(omni_subop PRIVATE OMNI_SUBOP_BUILD=1)
 else()
@@ -90,6 +107,10 @@ install(DIRECTORY src/kernel src/adapters
 if(OMNI_SUBOP_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+if(OMNI_SUBOP_BUILD_BENCHMARKS)
+    add_subdirectory(benchmarks)
 endif()
 
 if(OMNI_SUBOP_BUILD_VELOX_PLUGIN)

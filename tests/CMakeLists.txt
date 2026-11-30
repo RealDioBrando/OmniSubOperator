@@ -16,8 +16,9 @@
 # cmake/OmniSubOpGTest.cmake for the provider selection
 # (OMNI_SUBOP_GTEST_PROVIDER = auto | system | fetch).
 
-file(GLOB OMNI_SUBOP_TEST_SOURCES CONFIGURE_DEPENDS
-        ${CMAKE_CURRENT_SOURCE_DIR}/*Test.cpp)
+file(GLOB_RECURSE OMNI_SUBOP_TEST_SOURCES CONFIGURE_DEPENDS
+        ${CMAKE_CURRENT_SOURCE_DIR}/*Test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/*_test.cpp)
 
 # First pass: which tests are gtest-based? This decides whether GoogleTest has
 # to be provisioned at all, so a self-contained test set keeps zero external

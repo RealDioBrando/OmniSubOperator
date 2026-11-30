@@ -128,3 +128,64 @@ else()
         "hash_keys_velox_plugin skipped: pass -DVELOX_LIBRARY=<dir>/libvelox.so "
         "to build it")
 endif()
+
+
+# ---------------------------------------------------------------------------
+# aggregate plugin (omni_subop_aggregate_velox_plugin)
+#
+# Uses the shared OmniSubOperator aggregate adapters/kernels and installs the
+# dispatcher behind omniSubOpSetAggregateHook.
+add_library(
+    omni_subop_aggregate_velox_plugin SHARED
+    AggregateVeloxPlugin.cpp)
+target_compile_features(omni_subop_aggregate_velox_plugin PRIVATE cxx_std_17)
+target_include_directories(
+    omni_subop_aggregate_velox_plugin
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+if(OMNI_SUBOP_VELOX_OVERLAY_INCLUDE_DIR)
+    target_include_directories(
+        omni_subop_aggregate_velox_plugin BEFORE PRIVATE
+        ${OMNI_SUBOP_VELOX_OVERLAY_INCLUDE_DIR})
+endif()
+target_link_libraries(
+    omni_subop_aggregate_velox_plugin PRIVATE
+    ${OMNI_SUBOP_VELOX_PLUGIN_CORE}
+    ${CMAKE_DL_LIBS})
+if(TARGET velox_exec)
+    target_link_libraries(
+        omni_subop_aggregate_velox_plugin PRIVATE velox_exec)
+else()
+    if(NOT VELOX_ROOT)
+        message(FATAL_ERROR
+            "Standalone aggregate plugin build requires -DVELOX_ROOT=<velox repo root>")
+    endif()
+    target_include_directories(
+        omni_subop_aggregate_velox_plugin PRIVATE ${VELOX_ROOT})
+    if(VELOX_BUILD_ROOT)
+        target_include_directories(
+            omni_subop_aggregate_velox_plugin PRIVATE ${VELOX_BUILD_ROOT})
+    endif()
+    if(VELOX_DEPENDENCY_PREFIX)
+        target_include_directories(
+            omni_subop_aggregate_velox_plugin PRIVATE
+            ${VELOX_DEPENDENCY_PREFIX}/include)
+    endif()
+    if(VELOX_LIBRARY AND EXISTS "${VELOX_LIBRARY}")
+        target_link_libraries(
+            omni_subop_aggregate_velox_plugin PRIVATE ${VELOX_LIBRARY})
+    endif()
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(
+        omni_subop_aggregate_velox_plugin PRIVATE -O3 -Wall -Wextra)
+endif()
+set_target_properties(
+    omni_subop_aggregate_velox_plugin
+    PROPERTIES PREFIX "lib"
+               OUTPUT_NAME "omni_subop_aggregate_velox_plugin"
+               POSITION_INDEPENDENT_CODE ON
+               INSTALL_RPATH "$ORIGIN")
+if(NOT TARGET velox_exec)
+    install(TARGETS omni_subop_aggregate_velox_plugin
+        DESTINATION ${CMAKE_INSTALL_PREFIX}/lib)
+endif()
