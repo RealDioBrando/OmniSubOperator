@@ -10,10 +10,13 @@
  *  - Raw update, merge, and extraction use distinct typed contracts.
  *
  * Failure classes are part of the contract:
- *  - INVALID_PLAN / INVALID_BATCH are pre-write failures. No state was
- *    modified and the caller may reject the batch or use its native path.
+ *  - INVALID_BATCH is a pre-write validation failure. No state was modified;
+ *    the caller may reject the batch or use its native path.
  *  - UNSUPPORTED_BEFORE_WRITE is a safe fallback request. No state was
  *    modified.
+ *  - INVALID_PLAN is fatal and is not a fallback signal. A released plan
+ *    pointer must not be passed to a typed entry; use after release is
+ *    invalid API use and is not guaranteed to return INVALID_PLAN.
  *  - Every other negative status is fatal. Mutation may already have
  *    occurred, so native replay is forbidden.
  */
