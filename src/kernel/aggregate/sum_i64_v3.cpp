@@ -68,67 +68,6 @@ private:
 };
 
 template <OmniSubOpSumOverflowPolicy Policy>
-class SumDeltaUpdater {
-public:
-    using input_type = int64_t;
-
-    int32_t apply(int32_t, const int64_t& value) noexcept {
-        if constexpr (Policy == OMNI_SUBOP_SUM_WRAP) {
-            delta_ = detail::wrap_add_i64(delta_, value);
-            has_value_ = true;
-            return OMNI_SUBOP_AGG_OK;
-        } else {
-            int64_t next = 0;
-            if (!detail::checked_add_i64(delta_, value, &next)) {
-                return OMNI_SUBOP_AGG_OVERFLOW_AFTER_WRITE;
-            }
-            delta_ = next;
-            has_value_ = true;
-            return OMNI_SUBOP_AGG_OK;
-        }
-    }
-
-    bool has_value() const noexcept { return has_value_; }
-    int64_t delta() const noexcept { return delta_; }
-
-private:
-    int64_t delta_ = 0;
-    bool has_value_ = false;
-};
-
-template <OmniSubOpSumOverflowPolicy Policy>
-int32_t apply_single_delta(
-    const OmniSubOpI64ValueStateView& state,
-    const SumDeltaUpdater<Policy>& delta) noexcept {
-    if (!delta.has_value()) {
-        return OMNI_SUBOP_AGG_OK;
-    }
-    char* const base = state.single_base;
-    char* const accumulator = base + state.value_offset;
-    if (detail::state_is_empty(state, base)) {
-        const int32_t status = detail::mark_state_has_value(state, base);
-        if (status != OMNI_SUBOP_AGG_OK) {
-            return status;
-        }
-        detail::store_i64_unaligned(accumulator, delta.delta());
-        return OMNI_SUBOP_AGG_OK;
-    }
-    const int64_t current = detail::load_i64_unaligned(accumulator);
-    if constexpr (Policy == OMNI_SUBOP_SUM_WRAP) {
-        detail::store_i64_unaligned(
-            accumulator, detail::wrap_add_i64(current, delta.delta()));
-        return OMNI_SUBOP_AGG_OK;
-    } else {
-        int64_t result = 0;
-        if (!detail::checked_add_i64(current, delta.delta(), &result)) {
-            return OMNI_SUBOP_AGG_OVERFLOW_AFTER_WRITE;
-        }
-        detail::store_i64_unaligned(accumulator, result);
-        return OMNI_SUBOP_AGG_OK;
-    }
-}
-
-template <OmniSubOpSumOverflowPolicy Policy>
 int32_t dispatch_update(
     const OmniSubOpSumI64Plan& plan,
     const OmniSubOpSumI64Batch& batch,
@@ -143,13 +82,12 @@ int32_t dispatch_update(
 
     switch (batch.state.mapping) {
     case OMNI_SUBOP_STATE_SINGLE: {
-        SumDeltaUpdater<Policy> delta;
-        const int32_t status = detail::dispatch_typed(
-            plan.header, batch.rows, batch.nulls, column, delta, metrics);
-        if (status != OMNI_SUBOP_AGG_OK) {
-            return status;
-        }
-        return apply_single_delta(batch.state, delta);
+        // Single-group rows update the actual running accumulator in row order.
+        // This preserves native semantics; it is neither an exact-total sum
+        // nor a detached call-local delta.
+        SumStateUpdater<OMNI_SUBOP_STATE_SINGLE, Policy> updater(batch.state);
+        return detail::dispatch_typed(
+            plan.header, batch.rows, batch.nulls, column, updater, metrics);
     }
     case OMNI_SUBOP_STATE_GROUP_BASES: {
         SumStateUpdater<OMNI_SUBOP_STATE_GROUP_BASES, Policy> updater(batch.state);
@@ -203,13 +141,12 @@ int32_t dispatch_merge(
 
     switch (batch.state.mapping) {
     case OMNI_SUBOP_STATE_SINGLE: {
-        SumDeltaUpdater<Policy> delta;
-        const int32_t status = detail::dispatch_typed(
-            plan.header, batch.rows, batch.nulls, column, delta, metrics);
-        if (status != OMNI_SUBOP_AGG_OK) {
-            return status;
-        }
-        return apply_single_delta(batch.state, delta);
+        // Single-group rows update the actual running accumulator in row order.
+        // This preserves native semantics; it is neither an exact-total sum
+        // nor a detached call-local delta.
+        SumStateUpdater<OMNI_SUBOP_STATE_SINGLE, Policy> updater(batch.state);
+        return detail::dispatch_typed(
+            plan.header, batch.rows, batch.nulls, column, updater, metrics);
     }
     case OMNI_SUBOP_STATE_GROUP_BASES: {
         SumStateUpdater<OMNI_SUBOP_STATE_GROUP_BASES, Policy> updater(batch.state);

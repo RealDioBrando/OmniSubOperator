@@ -306,6 +306,103 @@ void test_wrap_checked_and_partial_write() {
     CHECK_EQ(cells.value(0), 2);
 }
 
+void test_checked_single_uses_running_accumulator() {
+    ValueCells cells;
+    cells.value(0) = -1;
+    cells.empty_byte(0) = 0;
+    int64_t cancellation_values[2] = {
+        std::numeric_limits<int64_t>::max(), 1};
+
+    OmniSubOpSumI64Batch single{};
+    single.rows = rows_all(0, 2);
+    single.values = i64_flat(cancellation_values, 2);
+    single.nulls = null_none();
+    single.state = value_state_single(cells.bases[0], 8, empty_bits());
+    const auto checked = sum_plan(OMNI_SUBOP_SUM_CHECKED,
+                                  OMNI_SUBOP_PHASE_RAW_UPDATE);
+    CHECK_EQ(omni_subop_sum_i64_update_v3(&checked, &single, nullptr),
+             OMNI_SUBOP_AGG_OK);
+    CHECK_EQ(cells.value(0), std::numeric_limits<int64_t>::max());
+    CHECK_EQ(cells.empty_byte(0), 0);
+
+    // The running accumulator is INT64_MAX, so adding 1 must fail immediately;
+    // the following -1 is never replayed to cancel the first row.
+    cells.value(0) = std::numeric_limits<int64_t>::max();
+    int64_t overflow_values[2] = {1, -1};
+    single.values = i64_flat(overflow_values, 2);
+    CHECK_EQ(omni_subop_sum_i64_update_v3(&checked, &single, nullptr),
+             OMNI_SUBOP_AGG_OVERFLOW_AFTER_WRITE);
+    CHECK_EQ(cells.value(0), std::numeric_limits<int64_t>::max());
+
+    // {1,-2} distinguishes stop-on-first-overflow from a replay that stores
+    // the wrapped overflow and then applies the later row.
+    int64_t no_replay_values[2] = {1, -2};
+    single.values = i64_flat(no_replay_values, 2);
+    CHECK_EQ(omni_subop_sum_i64_update_v3(&checked, &single, nullptr),
+             OMNI_SUBOP_AGG_OVERFLOW_AFTER_WRITE);
+    CHECK_EQ(cells.value(0), std::numeric_limits<int64_t>::max());
+
+    single.values = i64_flat(overflow_values, 2);
+    const auto wrap = sum_plan(OMNI_SUBOP_SUM_WRAP,
+                               OMNI_SUBOP_PHASE_RAW_UPDATE);
+    CHECK_EQ(omni_subop_sum_i64_update_v3(&wrap, &single, nullptr),
+             OMNI_SUBOP_AGG_OK);
+    CHECK_EQ(cells.value(0), std::numeric_limits<int64_t>::max());
+
+    // The same running state must be carried across separate raw-update calls.
+    cells.value(0) = -1;
+    int64_t first_cancellation = std::numeric_limits<int64_t>::max();
+    single.rows = rows_all(0, 1);
+    single.values = i64_flat(&first_cancellation, 1);
+    CHECK_EQ(omni_subop_sum_i64_update_v3(&checked, &single, nullptr),
+             OMNI_SUBOP_AGG_OK);
+    CHECK_EQ(cells.value(0), std::numeric_limits<int64_t>::max() - 1);
+    int64_t second_cancellation = 1;
+    single.values = i64_flat(&second_cancellation, 1);
+    CHECK_EQ(omni_subop_sum_i64_update_v3(&checked, &single, nullptr),
+             OMNI_SUBOP_AGG_OK);
+    CHECK_EQ(cells.value(0), std::numeric_limits<int64_t>::max());
+
+    // Merge must use the same running-accumulator rule as raw update.
+    cells.value(0) = -1;
+    OmniSubOpSumI64MergeBatch single_merge{};
+    single_merge.rows = rows_all(0, 2);
+    single_merge.partials = i64_partial_flat(cancellation_values, 2);
+    single_merge.nulls = null_none();
+    single_merge.state = value_state_single(cells.bases[0], 8, empty_bits());
+    const auto checked_merge = sum_plan(OMNI_SUBOP_SUM_CHECKED,
+                                        OMNI_SUBOP_PHASE_MERGE);
+    CHECK_EQ(omni_subop_sum_i64_merge_v3(&checked_merge, &single_merge, nullptr),
+             OMNI_SUBOP_AGG_OK);
+    CHECK_EQ(cells.value(0), std::numeric_limits<int64_t>::max());
+
+    // Separate merge calls must also continue from the actual running state.
+    cells.value(0) = -1;
+    int64_t first_merge = std::numeric_limits<int64_t>::max();
+    single_merge.rows = rows_all(0, 1);
+    single_merge.partials = i64_partial_flat(&first_merge, 1);
+    CHECK_EQ(omni_subop_sum_i64_merge_v3(&checked_merge, &single_merge, nullptr),
+             OMNI_SUBOP_AGG_OK);
+    CHECK_EQ(cells.value(0), std::numeric_limits<int64_t>::max() - 1);
+    int64_t second_merge = 1;
+    single_merge.partials = i64_partial_flat(&second_merge, 1);
+    CHECK_EQ(omni_subop_sum_i64_merge_v3(&checked_merge, &single_merge, nullptr),
+             OMNI_SUBOP_AGG_OK);
+    CHECK_EQ(cells.value(0), std::numeric_limits<int64_t>::max());
+
+    cells.value(0) = std::numeric_limits<int64_t>::max();
+    single_merge.rows = rows_all(0, 2);
+    single_merge.partials = i64_partial_flat(overflow_values, 2);
+    CHECK_EQ(omni_subop_sum_i64_merge_v3(&checked_merge, &single_merge, nullptr),
+             OMNI_SUBOP_AGG_OVERFLOW_AFTER_WRITE);
+    CHECK_EQ(cells.value(0), std::numeric_limits<int64_t>::max());
+
+    single_merge.partials = i64_partial_flat(no_replay_values, 2);
+    CHECK_EQ(omni_subop_sum_i64_merge_v3(&checked_merge, &single_merge, nullptr),
+             OMNI_SUBOP_AGG_OVERFLOW_AFTER_WRITE);
+    CHECK_EQ(cells.value(0), std::numeric_limits<int64_t>::max());
+}
+
 void test_extract_and_tristate() {
     ValueCells cells;
     cells.empty_byte(0) = 1;
@@ -652,6 +749,7 @@ int main() {
     test_single_state_and_null_count();
     test_merge_grouped_and_single();
     test_wrap_checked_and_partial_write();
+    test_checked_single_uses_running_accumulator();
     test_extract_and_tristate();
     test_malformed_is_nonmutating();
     test_state_pointer_underflow_and_zero_group_extract();
